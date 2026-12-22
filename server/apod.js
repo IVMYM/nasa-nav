@@ -14,7 +14,9 @@ function isPlaceholder(url) {
     /\/calendar\//i.test(url) ||
     /\/S_[^/]+\.(jpg|jpeg|png)/i.test(url) ||
     /nasa-logo/i.test(url) ||
-    /wp-content\/themes\/nasa-child\/assets\/images/i.test(url)
+    /wp-content\/themes\/nasa-child\/assets\/images/i.test(url) ||
+    /gravatar\.com\//i.test(url) ||
+    /favicon/i.test(url)
   )
 }
 
@@ -42,17 +44,27 @@ function apodArchiveLink(dateText) {
   return `https://apod.nasa.gov/apod/ap${year.slice(2)}${month}${day}.html`
 }
 
-export function parseApodHtml(html) {
-  const block = html.match(/media-detail-hero__media[\s\S]{0,6000}?<\/div>\s*<\/div>/i)?.[0]
-    || html.match(/media-detail-hero__media[\s\S]{0,6000}/i)?.[0]
-  if (!block) throw new Error('APOD 页面没有主图')
-  const sources = [...block.matchAll(/<img[^>]+src="([^"]+)"/gi)].map((match) => decodeHtml(match[1]))
-  const raw = sources.find((url) => !isPlaceholder(url.split('?')[0]))
-  if (!raw) throw new Error('APOD 页面返回的是占位图')
-  const base = raw.split('?')[0]
-  const imageUrl = /\.(jpe?g|png|webp)$/i.test(base) ? `${base}?w=2048` : raw
+function youtubeIdFromUrl(url) {
+  if (!url) return ''
+  const match = String(url).match(
+    /(?:youtube\.com\/(?:embed\/|shorts\/|watch\?v=)|youtu\.be\/)([\w-]{6,})/i,
+  )
+  return match?.[1] || ''
+}
+
+function youtubePoster(videoId) {
+  return `https://i.ytimg.com/vi/${videoId}/maxresdefault.jpg`
+}
+
+function youtubeWatchUrl(videoId) {
+  return `https://www.youtube.com/watch?v=${videoId}`
+}
+
+function extractMeta(html) {
   const title = decodeHtml(
-    (html.match(/<h2 class="display-48[^"]*"[^>]*>([^<]+)<\/h2>/i) || [])[1] || '',
+    (html.match(/<h2 class="display-48[^"]*"[^>]*>([^<]+)<\/h2>/i)
+      || html.match(/<h1 class="display-48[^"]*"[^>]*>([^<]+)<\/h1>/i)
+      || [])[1] || '',
   ) || 'Astronomy Picture of the Day'
   const pageUrl = decodeHtml(
     (html.match(/href="(https:\/\/science\.nasa\.gov\/image-article\/apod-[^"]+)"/i) || [])[1] || '',
@@ -60,12 +72,68 @@ export function parseApodHtml(html) {
   const dateText = decodeHtml(
     (html.match(/Date:[\s\S]{0,240}?([A-Za-z]+\s+\d{1,2},\s+\d{4})/i) || [])[1] || '',
   )
+  return { title, pageUrl, dateText }
+}
+
+function pickOgImage(html) {
+  const candidates = [
+    ...(html.matchAll(/property="og:image(?::secure_url)?"[^>]*content="([^"]+)"/gi)),
+    ...(html.matchAll(/content="([^"]+)"[^>]*property="og:image(?::secure_url)?"/gi)),
+    ...(html.matchAll(/"contentUrl"\s*:\s*"(https:[^"]+assets\.science\.nasa\.gov[^"]+\.(?:jpe?g|png|webp)[^"]*)"/gi)),
+  ].map((match) => decodeHtml(match[1]))
+  const raw = candidates.find((url) => !isPlaceholder(url.split('?')[0]))
+  if (!raw) return ''
+  const base = raw.split('?')[0]
+  return /\.(jpe?g|png|webp)$/i.test(base) ? `${base}?w=2048` : raw
+}
+
+function heroMediaBlock(html) {
+  return html.match(/class="[^"]*media-detail-hero__media[^"]*"[\s\S]{0,8000}?<\/div>/i)?.[0]
+    || html.match(/media-detail-hero__media[\s\S]{0,6000}?<\/div>\s*<\/div>/i)?.[0]
+    || html.match(/media-detail-hero__media[\s\S]{0,6000}/i)?.[0]
+    || ''
+}
+
+export function parseApodHtml(html) {
+  const block = heroMediaBlock(html)
+  if (!block) throw new Error('APOD 页面没有主图')
+
+  const { title, pageUrl, dateText } = extractMeta(html)
+  const youtubeId = youtubeIdFromUrl(
+    (block.match(/src="(https?:\/\/(?:www\.)?youtube\.com\/[^"]+)"/i)
+      || html.match(/src="(https?:\/\/(?:www\.)?youtube\.com\/embed\/[^"]+)"/i)
+      || [])[1] || '',
+  )
+
+  const sources = [...block.matchAll(/<img[^>]+src="([^"]+)"/gi)].map((match) => decodeHtml(match[1]))
+  const rawImage = sources.find((url) => !isPlaceholder(url.split('?')[0])) || pickOgImage(html)
+
+  if (youtubeId) {
+    // Prefer the YouTube poster on video days — og:image on science.nasa.gov/apod/
+    // is sometimes a stale featured still unrelated to today's embed.
+    const imageUrl = youtubePoster(youtubeId)
+    return {
+      imageUrl,
+      videoUrl: youtubeWatchUrl(youtubeId),
+      pageUrl: APOD_PAGE,
+      title,
+      date: dateText,
+      source: 'apod',
+      mediaType: 'video',
+      archiveUrl: apodArchiveLink(dateText),
+    }
+  }
+
+  if (!rawImage) throw new Error('APOD 页面返回的是占位图')
+  const base = rawImage.split('?')[0]
+  const imageUrl = /\.(jpe?g|png|webp)$/i.test(base) ? `${base}?w=2048` : rawImage
   return {
     imageUrl,
     pageUrl,
     title,
     date: dateText,
     source: 'apod',
+    mediaType: 'image',
     archiveUrl: apodArchiveLink(dateText),
   }
 }
@@ -97,9 +165,24 @@ async function apodFromApi() {
     } catch {
       continue
     }
-    const candidate = payload.media_type === 'video'
-      ? payload.thumbnail_url
-      : payload.hdurl || payload.url
+
+    if (payload.media_type === 'video') {
+      const videoId = youtubeIdFromUrl(payload.url)
+      const imageUrl = payload.thumbnail_url || (videoId ? youtubePoster(videoId) : '')
+      if (isPlaceholder(imageUrl) && !videoId) continue
+      return {
+        imageUrl: imageUrl || youtubePoster(videoId),
+        videoUrl: videoId ? youtubeWatchUrl(videoId) : payload.url,
+        pageUrl: APOD_PAGE,
+        title: payload.title || 'Astronomy Picture of the Day',
+        date: payload.date || date,
+        source: 'apod',
+        mediaType: 'video',
+        archiveUrl: apodArchiveLink(payload.date || date),
+      }
+    }
+
+    const candidate = payload.hdurl || payload.url
     if (isPlaceholder(candidate)) continue
     return {
       imageUrl: candidate,
@@ -107,6 +190,7 @@ async function apodFromApi() {
       title: payload.title || 'Astronomy Picture of the Day',
       date: payload.date || date,
       source: 'apod',
+      mediaType: 'image',
       archiveUrl: apodArchiveLink(payload.date || date),
     }
   }
