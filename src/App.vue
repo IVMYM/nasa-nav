@@ -181,7 +181,7 @@ async function loadBackground(next = source.value) {
     const response = await fetch(path, { cache: 'no-store' })
     if (!response.ok) throw new Error(next === 'gallery' ? 'NASA 图库加载失败，请稍后再试' : '每日天文加载失败，请稍后再试')
     const payload = await response.json()
-    if (!payload?.imageUrl) throw new Error('没有可用图片')
+    if (!payload?.imageUrl && !payload?.videoUrl) throw new Error('没有可用图片')
     bg.value = payload
     source.value = next
   } catch (error) {
